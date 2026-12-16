@@ -23,8 +23,15 @@ struct Assets {
 
 pub fn router(root: impl Into<PathBuf>, kind: Kind) -> Router {
     let root = root.into();
+    let mut files = ServeDir::new(&root);
+    // The engine has a fixed time to download these, so slow connections get
+    // the `.gz` copies written by scripts/vendor.mjs. Only the original name is
+    // public; asking for the `.gz` path is still refused.
+    if matches!(kind, Kind::Runtime) {
+        files = files.precompressed_gzip();
+    }
     Router::new()
-        .fallback_service(ServeDir::new(&root))
+        .fallback_service(files)
         .layer(middleware::from_fn_with_state(
             Arc::new(Assets { root, kind }),
             guard,
@@ -148,6 +155,53 @@ mod tests {
     use super::*;
     use axum::body::{Body, to_bytes};
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn runtime_files_are_sent_gzipped_only_to_clients_that_accept_it() {
+        let dir = std::env::temp_dir().join(format!("asset-gzip-{}", rand::random::<u64>()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        tokio::fs::write(dir.join("public-suffix-list.dat"), b"plain")
+            .await
+            .unwrap();
+        tokio::fs::write(dir.join("public-suffix-list.dat.gz"), b"packed")
+            .await
+            .unwrap();
+        let app = router(&dir, Kind::Runtime);
+        for (accept, encoding, body) in [
+            (Some("gzip, br"), Some("gzip"), &b"packed"[..]),
+            (None, None, &b"plain"[..]),
+        ] {
+            let mut request = Request::builder().uri("/public-suffix-list.dat");
+            if let Some(value) = accept {
+                request = request.header("accept-encoding", value);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response
+                    .headers()
+                    .get("content-encoding")
+                    .and_then(|v| v.to_str().ok()),
+                encoding
+            );
+            assert_eq!(&to_bytes(response.into_body(), 1024).await.unwrap()[..], body);
+        }
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/public-suffix-list.dat.gz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        tokio::fs::remove_dir_all(dir).await.unwrap();
+    }
 
     #[tokio::test]
     async fn only_public_assets_are_readable_even_with_secrets_in_the_web_tree() {

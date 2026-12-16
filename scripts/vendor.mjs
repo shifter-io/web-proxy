@@ -1,5 +1,6 @@
 import { cp, mkdir, rm, readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import { gzipSync } from 'node:zlib';
 const require = createRequire(import.meta.url);
 const { scramjetPath } = require('@mercuryworkshop/scramjet/path');
 const { baremuxPath } = require('@mercuryworkshop/bare-mux/node');
@@ -53,3 +54,18 @@ await writeFile(modulePath, source.replace(original, `          if (error) strea
         } catch {
         }
         end_callback(error);`));
+
+// Gzip copies of the large engine files, served when the browser accepts them.
+// Must stay last so the copies include the patches above.
+for (const file of [
+  'public-suffix-list.dat',
+  'vendor/scram/scramjet.all.js',
+  'vendor/scram/scramjet.sync.js',
+  'vendor/scram/scramjet.wasm.wasm',
+  'vendor/baremux/index.js',
+  'vendor/baremux/worker.js',
+  'vendor/libcurl/index.mjs',
+]) {
+  const path = `web/runtime/${file}`;
+  await writeFile(`${path}.gz`, gzipSync(await readFile(path), {level: 9}));
+}
