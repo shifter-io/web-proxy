@@ -39,6 +39,7 @@ secrets/
 target/
 node_modules/
 web/runtime/vendor/
+web/runtime/*.gz
 artifacts/
 *.log
 *.db
