@@ -113,15 +113,7 @@ async fn asset_headers(
 ) -> axum::response::Response {
     let path = request.uri().path().to_owned();
     let mut response = next.run(request).await;
-    let cache = if !response.status().is_success() {
-        "no-store"
-    } else if path.starts_with("/sdk/releases/") {
-        "public, max-age=31536000, immutable"
-    } else if path.starts_with("/sdk/v1/") {
-        "public, no-cache"
-    } else {
-        "no-store"
-    };
+    let cache = public_assets::cache_policy(&path, response.status());
     response
         .headers_mut()
         .insert("cache-control", HeaderValue::from_static(cache));

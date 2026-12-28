@@ -103,8 +103,62 @@ for(const step of ['features','storage','register','transport']) {
       const event=new Event('message');event.data={command:'start',engineId:'test',ticket:'test',url:'https://example.com'};
       window.dispatchEvent(event);await flush();
     }
-    t.mock.timers.tick(12000);await flush();await task;
+    t.mock.timers.tick(step==='transport'?45000:12000);await flush();await task;
     assert.equal(sent.at(-1).type,'error');assert.match(loading.textContent,/Reload|full browser/);
     assert.doesNotMatch(loading.textContent,/Preparing/);
+  });
+}
+
+async function startable(t, {data, transport=async()=>{}}) {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const sent=[],opened=[],window=new EventTarget();
+  const node=()=>({setAttribute(){},addEventListener(){},remove(){},style:{}});
+  const context={setTimeout,clearTimeout,URL,Promise,WebAssembly,SharedWorker:class{},window,
+    location:{href:'https://runtime.test/index.html'},document:{getElementById:()=>null,body:{appendChild(){}}},
+    createRuntimeBridge:async()=>({query:'fixture',send:(type,value)=>sent.push({type,...value}),accepts:()=>true}),
+    prepareRuntimeData:data,
+    navigator:{serviceWorker:{controller:{scriptURL:'https://runtime.test/sw.js?fixture'},register:async()=>{}}},
+    $scramjetLoadController:()=>({ScramjetController:class {
+      async init(){}
+      createFrame(){return {frame:node(),addEventListener(){},go:url=>opened.push(url)};}
+    }}),
+    BareMux:{BareMuxConnection:class {setTransport(){return transport();}}}};
+  await runInNewContext(lifecycle+'\n'+runtime,context);
+  const command=async name=>{
+    const event=new Event('message');event.data={command:name,engineId:name,ticket:'test',url:'https://example.com'};
+    window.dispatchEvent(event);await flush();
+  };
+  return {sent,opened,command};
+}
+
+test('a slow suffix download does not delay ready, but no website opens before it finishes',async t=>{
+  let finish;
+  const e=await startable(t,{data:()=>new Promise(resolve=>{finish=resolve;})});
+  assert.equal(e.sent.at(-1).type,'ready');
+  await e.command('start');
+  t.mock.timers.tick(40000);await flush();
+  assert.deepEqual(e.opened,[]);assert.equal(e.sent.at(-1).type,'ready');
+  finish();await flush();
+  assert.deepEqual(e.opened,['https://example.com']);
+});
+
+test('a transport download slower than twelve seconds still starts',async t=>{
+  let finish;
+  const e=await startable(t,{data:async()=>{},transport:()=>new Promise(resolve=>{finish=resolve;})});
+  await e.command('start');t.mock.timers.tick(40000);await flush();
+  finish();await flush();
+  assert.deepEqual(e.opened,['https://example.com']);
+});
+
+for(const failure of ['rejected','stalled']) {
+  test(`a ${failure} suffix download is reported and Reload downloads it again`,async t=>{
+    let calls=0;
+    const e=await startable(t,{data:()=>++calls>1?Promise.resolve()
+      :failure==='rejected'?Promise.reject(new Error('sensitive detail')):new Promise(()=>{})});
+    await e.command('start');t.mock.timers.tick(45000);await flush();
+    assert.deepEqual(e.opened,[]);assert.equal(e.sent.at(-1).type,'error');
+    assert.match(e.sent.at(-1).message,/Reload/);assert.doesNotMatch(e.sent.at(-1).message,/sensitive/);
+    await e.command('reconnect');
+    assert.equal(calls,2);assert.deepEqual(e.opened,['https://example.com']);
   });
 }

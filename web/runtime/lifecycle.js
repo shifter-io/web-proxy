@@ -1,4 +1,6 @@
 // Setup deadlines are separate from destination loading and proxy recovery.
+// The engine files are about 1 MB compressed, so slow links get longer for them.
+const engineDownloadLimit = 45000;
 async function runtimeDeadline(task, message, milliseconds = 12000) {
   let timer;
   try {

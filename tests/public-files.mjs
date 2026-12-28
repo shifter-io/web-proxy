@@ -15,6 +15,7 @@ export const privatePaths = [
   '/sdk/.env.captcha', '/sdk/v1/.env.captcha', '/sdk/src/client.js', '/sdk/releases/1.0.0/.env',
   '/sdk/releases/1.0.0/client.js.bak', '/sdk/releases/1.0.0/../../../../.env.captcha',
   '/vendor/.env.captcha', '/vendor/scram/scramjet.all.js.map',
+  '/public-suffix-list.dat.gz', '/vendor/libcurl/index.mjs.gz',
   '/api/../.env.captcha', '/api/%2e%2e/.env.captcha',
 ];
 

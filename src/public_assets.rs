@@ -2,11 +2,11 @@
 use axum::{
     Router,
     extract::{Request, State},
-    http::{Method, StatusCode},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
 };
-use std::{path::PathBuf, sync::Arc};
+use std::{fs::Metadata, path::PathBuf, sync::Arc, time::UNIX_EPOCH};
 use tower_http::services::ServeDir;
 
 #[derive(Clone, Copy)]
@@ -110,6 +110,54 @@ fn public_path(kind: Kind, path: &str) -> Option<&str> {
     allowed.then_some(file)
 }
 
+/// The large engine downloads. Browsers may keep them, but must ask whether they
+/// changed before every use.
+fn revalidated(path: &str) -> bool {
+    path == "/public-suffix-list.dat" || path.starts_with("/vendor/")
+}
+
+pub fn cache_policy(path: &str, status: StatusCode) -> &'static str {
+    // A 304 updates the stored copy's headers, so it needs the file's own policy.
+    if !status.is_success() && status != StatusCode::NOT_MODIFIED {
+        "no-store"
+    } else if path.starts_with("/sdk/releases/") {
+        "public, max-age=31536000, immutable"
+    } else if path.starts_with("/sdk/v1/") || revalidated(path) {
+        "public, no-cache"
+    } else {
+        "no-store"
+    }
+}
+
+/// Dates alone cannot tell a rollback: the older image has older files, which
+/// `If-Modified-Since` reports as unchanged. The tag matches one exact version.
+fn entity_tag(meta: &Metadata) -> Option<HeaderValue> {
+    let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    HeaderValue::from_str(&format!("W/\"{:x}-{:x}\"", meta.len(), modified.as_nanos())).ok()
+}
+
+fn has_current_copy(headers: &HeaderMap, tag: &HeaderValue) -> bool {
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|value| value.trim().as_bytes() == tag.as_bytes())
+}
+
+async fn send_revalidated(tag: HeaderValue, mut request: Request, next: Next) -> Response {
+    let mut response = if has_current_copy(request.headers(), &tag) {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        request.headers_mut().remove(header::IF_MODIFIED_SINCE);
+        next.run(request).await
+    };
+    let headers = response.headers_mut();
+    headers.insert(header::ETAG, tag);
+    headers.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    response
+}
+
 async fn guard(State(assets): State<Arc<Assets>>, request: Request, next: Next) -> Response {
     if !matches!(*request.method(), Method::GET | Method::HEAD) {
         return not_found();
@@ -124,6 +172,7 @@ async fn guard(State(assets): State<Arc<Assets>>, request: Request, next: Next) 
         _ => return not_found(),
     }
     let mut path = assets.root.clone();
+    let mut tag = None;
     let mut components = file.split('/').peekable();
     while let Some(component) = components.next() {
         path.push(component);
@@ -134,8 +183,23 @@ async fn guard(State(assets): State<Arc<Assets>>, request: Request, next: Next) 
                         meta.is_dir()
                     } else {
                         meta.is_file()
-                    } => {}
+                    } =>
+            {
+                tag = entity_tag(&meta);
+            }
             _ => return not_found(),
+        }
+    }
+    if matches!(assets.kind, Kind::Runtime) {
+        // The compressed copy may be sent in place of the file: same rule.
+        path.as_mut_os_string().push(".gz");
+        if let Ok(meta) = tokio::fs::symlink_metadata(&path).await
+            && !meta.is_file()
+        {
+            return not_found();
+        }
+        if let Some(tag) = tag.filter(|_| revalidated(request.uri().path())) {
+            return send_revalidated(tag, request, next).await;
         }
     }
     next.run(request).await
@@ -188,7 +252,10 @@ mod tests {
                     .and_then(|v| v.to_str().ok()),
                 encoding
             );
-            assert_eq!(&to_bytes(response.into_body(), 1024).await.unwrap()[..], body);
+            assert_eq!(
+                &to_bytes(response.into_body(), 1024).await.unwrap()[..],
+                body
+            );
         }
         let response = app
             .oneshot(
@@ -199,6 +266,113 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        tokio::fs::remove_dir_all(dir).await.unwrap();
+    }
+
+    async fn get(app: &Router, path: &str, headers: &[(&str, &str)]) -> Response {
+        let mut request = Request::builder().uri(path);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        app.clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn engine_files_are_revalidated_by_exact_version() {
+        let dir = std::env::temp_dir().join(format!("asset-etag-{}", rand::random::<u64>()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let file = dir.join("public-suffix-list.dat");
+        tokio::fs::write(&file, b"newer").await.unwrap();
+        tokio::fs::write(dir.join("sw.js"), b"worker")
+            .await
+            .unwrap();
+        let app = router(&dir, Kind::Runtime);
+        let path = "/public-suffix-list.dat";
+        let first = get(&app, path, &[]).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        assert_eq!(first.headers()["vary"], "accept-encoding");
+        let tag = first.headers()["etag"].to_str().unwrap().to_owned();
+        let listed = format!("\"other\", {tag}");
+        for value in [&tag, &listed] {
+            let same = get(&app, path, &[("if-none-match", value)]).await;
+            assert_eq!(same.status(), StatusCode::NOT_MODIFIED);
+            assert_eq!(same.headers()["etag"], tag.as_str());
+            assert!(to_bytes(same.into_body(), 1024).await.unwrap().is_empty());
+        }
+
+        // A rollback installs a file older than the copy the browser holds.
+        std::fs::write(&file, b"older").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+            .unwrap();
+        let since = "Fri, 01 Jan 2100 00:00:00 GMT";
+        let rolled_back = get(
+            &app,
+            path,
+            &[("if-none-match", &tag), ("if-modified-since", since)],
+        )
+        .await;
+        assert_eq!(rolled_back.status(), StatusCode::OK);
+        assert_eq!(
+            &to_bytes(rolled_back.into_body(), 1024).await.unwrap()[..],
+            b"older"
+        );
+        assert!(
+            get(&app, "/sw.js", &[])
+                .await
+                .headers()
+                .get("etag")
+                .is_none()
+        );
+        tokio::fs::remove_dir_all(dir).await.unwrap();
+    }
+
+    #[test]
+    fn only_engine_downloads_and_the_sdk_may_be_kept_by_browsers() {
+        for status in [StatusCode::OK, StatusCode::NOT_MODIFIED] {
+            for (path, policy) in [
+                ("/public-suffix-list.dat", "public, no-cache"),
+                ("/vendor/libcurl/index.mjs", "public, no-cache"),
+                ("/sdk/v1/shifter-web-proxy.js", "public, no-cache"),
+                (
+                    "/sdk/releases/1.0.0/client.js",
+                    "public, max-age=31536000, immutable",
+                ),
+                ("/", "no-store"),
+                ("/index.html", "no-store"),
+                ("/runtime.js", "no-store"),
+                ("/sw.js", "no-store"),
+                ("/api/v1/session", "no-store"),
+            ] {
+                assert_eq!(cache_policy(path, status), policy, "{path}");
+            }
+        }
+        for path in ["/vendor/missing.js", "/sdk/releases/1.0.0/missing.js"] {
+            assert_eq!(cache_policy(path, StatusCode::NOT_FOUND), "no-store");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symlinked_compressed_copy_is_never_followed() {
+        let dir = std::env::temp_dir().join(format!("asset-gzlink-{}", rand::random::<u64>()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        tokio::fs::write(dir.join("secret"), b"fixture")
+            .await
+            .unwrap();
+        tokio::fs::write(dir.join("runtime.js"), b"plain")
+            .await
+            .unwrap();
+        std::os::unix::fs::symlink(dir.join("secret"), dir.join("runtime.js.gz")).unwrap();
+        let app = router(&dir, Kind::Runtime);
+        let response = get(&app, "/runtime.js", &[("accept-encoding", "gzip")]).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         tokio::fs::remove_dir_all(dir).await.unwrap();
     }
