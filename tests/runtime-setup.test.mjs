@@ -109,14 +109,14 @@ for(const step of ['features','storage','register','transport']) {
   });
 }
 
-async function startable(t, {data, transport=async()=>{}}) {
+async function startable(t, {data, transport=async()=>{}, preload=async()=>{}}) {
   t.mock.timers.enable({apis:['setTimeout','Date']});
   const sent=[],opened=[],window=new EventTarget();
   const node=()=>({setAttribute(){},addEventListener(){},remove(){},style:{}});
   const context={Date,setTimeout,clearTimeout,URL,Promise,WebAssembly,SharedWorker:class{},window,
     location:{href:'https://runtime.test/index.html'},document:{getElementById:()=>null,body:{appendChild(){}}},
     createRuntimeBridge:async()=>({query:'fixture',send:(type,value)=>sent.push({type,...value}),accepts:()=>true}),
-    prepareRuntimeData:data,preloadEngine:async()=>{},
+    prepareRuntimeData:data,preloadEngine:preload,
     navigator:{serviceWorker:{controller:{scriptURL:'https://runtime.test/sw.js?fixture'},register:async()=>{}}},
     $scramjetLoadController:()=>({ScramjetController:class {
       async init(){}
@@ -180,4 +180,14 @@ test('a quick download uses the ticket it was given',async t=>{
   await e.command('start',true);t.mock.timers.tick(15000);finish();await flush();
   assert.deepEqual(e.opened,['https://example.com']);
   assert.ok(!e.sent.some(message=>message.type==='proxy-failure'));
+});
+
+test('the WASM file downloads with the other engine files, before a website opens',async t=>{
+  let finish,calls=0;
+  const e=await startable(t,{data:async()=>{},preload:()=>{calls++;return new Promise(resolve=>{finish=resolve;});}});
+  assert.equal(calls,1);assert.equal(e.sent.at(-1).type,'ready');
+  await e.command('start',true);
+  assert.deepEqual(e.opened,[]);
+  finish();await flush();
+  assert.equal(calls,1);assert.deepEqual(e.opened,['https://example.com']);
 });
