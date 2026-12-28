@@ -59,7 +59,7 @@ test('runtime reports document loads, ignores anchors/cancelled navigation and r
   }
   await runInNewContext(lifecycle+'\n'+source, {
     SharedWorker:class{},WebAssembly,setTimeout,clearTimeout,
-    prepareRuntimeData:async()=>{},
+    prepareRuntimeData:async()=>{},preloadEngine:async()=>{},
     createRuntimeBridge:async () => ({query:'bound', send:(type,data={})=>messages.push({type,...data}), accepts:event=>event.origin==='http://control.test' && event.source===parent && event.data?.source==='shifter-control'}),
     parent, window, URL, queueMicrotask, console,
     location:{href:'http://runtime.test/index.html',protocol:'http:',host:'runtime.test',replace:() => {}},

@@ -26,3 +26,9 @@ async function prepareRuntimeData() {
     });
   } finally { db.close(); }
 }
+
+// The engine otherwise downloads this during the first destination request, while
+// the connection ticket is running out. A failure here is left to that request.
+async function preloadEngine() {
+  try { await (await fetch('/vendor/scram/scramjet.wasm.wasm')).arrayBuffer(); } catch { /* Loaded on demand. */ }
+}
