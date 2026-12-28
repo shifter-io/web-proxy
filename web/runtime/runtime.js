@@ -4,7 +4,8 @@
   catch { document.getElementById('loading').textContent = 'This browsing frame is not authorized.'; return; }
   let engineId;
   const send = (type, data = {}) => bridge.send(type, {...data, engineId});
-  let frame, connection, runtimeData, started = false, commandVersion = 0, targetUrl;
+  const download = () => Promise.all([prepareRuntimeData(), preloadEngine()]);
+  let frame, connection, engineFiles, started = false, commandVersion = 0, targetUrl;
   const showError = message => {
     const loading = document.getElementById('loading');
     if (loading) loading.textContent = message;
@@ -33,11 +34,11 @@
     await runtimeDeadline(() => navigator.serviceWorker.register(workerUrl, {scope:'/'}), 'The browser could not register its service worker. Open this page in a full browser and select Reload.');
     await waitForRuntimeWorker(workerUrl);
     connection = new BareMux.BareMuxConnection('/vendor/baremux/worker.js');
-    // The SDK allows 20 seconds until "ready", too short for this download on a
-    // slow link. Start it now and wait for it before the first destination
+    // The SDK allows 20 seconds until "ready", too short for these downloads on
+    // a slow link. Start them now and wait before the first destination
     // request. Not earlier: a pending fetch in the old worker delays the new one.
-    runtimeData = prepareRuntimeData();
-    runtimeData.catch(() => {}); // Reported by the start command.
+    engineFiles = download();
+    engineFiles.catch(() => {}); // Reported by the start command.
     window.addEventListener('message', async event => {
       if (!bridge.accepts(event)) return;
       const {command,ticket,url} = event.data;
@@ -55,16 +56,22 @@
           frame?.frame.remove();
           frame = null;
           const websocket = `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/wisp/${encodeURIComponent(ticket)}/`;
+          const received = Date.now();
           try {
             await runtimeDeadline(() => Promise.all([
-              runtimeData ||= prepareRuntimeData(),
+              engineFiles ||= download(),
               connection.setTransport('/vendor/libcurl/index.mjs',[{websocket}]),
             ]), 'The browser engine did not download in time.', engineDownloadLimit);
           } catch (error) {
-            runtimeData = null; // Reload reuses this runtime, so download again.
+            engineFiles = null; // Reload reuses this runtime, so download again.
             throw error;
           }
           if (version !== commandVersion) return;
+          if (event.data.recovery && Date.now() - received > ticketReuseLimit) {
+            // The SDK answers with a new ticket; the files are ready by then.
+            send('proxy-failure', {reason:'websocket', method:'GET', url:targetUrl});
+            return;
+          }
           frame = scramjet.createFrame();
           frame.frame.setAttribute('sandbox','allow-scripts allow-same-origin allow-forms');
           frame.frame.title = 'Destination website';

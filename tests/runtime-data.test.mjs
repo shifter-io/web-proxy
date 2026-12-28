@@ -44,3 +44,12 @@ test('aborted suffix cache writes fail initialization and close the database',as
   const e=environment(),task=e.prepare();await flush();e.abort();
   await assert.rejects(task,/could not be stored/);assert.equal(e.closed(),true);
 });
+
+test('the engine preload reads the whole WASM file and never fails setup',async()=>{
+  const requests=[];let read=false;
+  const context={fetch:async url=>{requests.push(url);return {arrayBuffer:async()=>{read=true;}};}};
+  runInNewContext(source,context);await context.preloadEngine();
+  assert.deepEqual(requests,['/vendor/scram/scramjet.wasm.wasm']);assert.equal(read,true);
+  const offline={fetch:async()=>{throw new TypeError('offline');}};
+  runInNewContext(source,offline);await offline.preloadEngine();
+});

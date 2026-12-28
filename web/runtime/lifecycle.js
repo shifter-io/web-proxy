@@ -1,6 +1,9 @@
 // Setup deadlines are separate from destination loading and proxy recovery.
-// The engine files are about 1 MB compressed, so slow links get longer for them.
-const engineDownloadLimit = 45000;
+// The engine files are about 1.2 MB compressed, so slow links get longer for them.
+const engineDownloadLimit = 75000;
+// A connection ticket lasts 30 seconds from just before the start command. After
+// this long, ask for a new one instead of opening a connection that is refused.
+const ticketReuseLimit = 20000;
 async function runtimeDeadline(task, message, milliseconds = 12000) {
   let timer;
   try {

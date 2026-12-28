@@ -92,7 +92,7 @@ for(const step of ['features','storage','register','transport']) {
     const context={setTimeout,clearTimeout,URL,Promise,WebAssembly,SharedWorker:class{},window,
       location:{href:'https://runtime.test/index.html'},document:{getElementById:()=>loading},
       createRuntimeBridge:async()=>({query:'fixture',send:(type,data)=>sent.push({type,...data}),accepts:()=>true}),
-      prepareRuntimeData:async()=>{},
+      prepareRuntimeData:async()=>{},preloadEngine:async()=>{},
       navigator:{...(step==='features'?{}:{serviceWorker:{controller:{scriptURL:'https://runtime.test/sw.js?fixture'},register:step==='register'?hang:async()=>{}}})},
       $scramjetLoadController:()=>({ScramjetController:class {init(){return step==='storage'?hang():Promise.resolve();}}}),
       BareMux:{BareMuxConnection:class {setTransport(){return hang();}}}};
@@ -103,20 +103,20 @@ for(const step of ['features','storage','register','transport']) {
       const event=new Event('message');event.data={command:'start',engineId:'test',ticket:'test',url:'https://example.com'};
       window.dispatchEvent(event);await flush();
     }
-    t.mock.timers.tick(step==='transport'?45000:12000);await flush();await task;
+    t.mock.timers.tick(step==='transport'?75000:12000);await flush();await task;
     assert.equal(sent.at(-1).type,'error');assert.match(loading.textContent,/Reload|full browser/);
     assert.doesNotMatch(loading.textContent,/Preparing/);
   });
 }
 
 async function startable(t, {data, transport=async()=>{}}) {
-  t.mock.timers.enable({apis:['setTimeout']});
+  t.mock.timers.enable({apis:['setTimeout','Date']});
   const sent=[],opened=[],window=new EventTarget();
   const node=()=>({setAttribute(){},addEventListener(){},remove(){},style:{}});
-  const context={setTimeout,clearTimeout,URL,Promise,WebAssembly,SharedWorker:class{},window,
+  const context={Date,setTimeout,clearTimeout,URL,Promise,WebAssembly,SharedWorker:class{},window,
     location:{href:'https://runtime.test/index.html'},document:{getElementById:()=>null,body:{appendChild(){}}},
     createRuntimeBridge:async()=>({query:'fixture',send:(type,value)=>sent.push({type,...value}),accepts:()=>true}),
-    prepareRuntimeData:data,
+    prepareRuntimeData:data,preloadEngine:async()=>{},
     navigator:{serviceWorker:{controller:{scriptURL:'https://runtime.test/sw.js?fixture'},register:async()=>{}}},
     $scramjetLoadController:()=>({ScramjetController:class {
       async init(){}
@@ -124,8 +124,8 @@ async function startable(t, {data, transport=async()=>{}}) {
     }}),
     BareMux:{BareMuxConnection:class {setTransport(){return transport();}}}};
   await runInNewContext(lifecycle+'\n'+runtime,context);
-  const command=async name=>{
-    const event=new Event('message');event.data={command:name,engineId:name,ticket:'test',url:'https://example.com'};
+  const command=async (name,recovery)=>{
+    const event=new Event('message');event.data={recovery,command:name,engineId:name,ticket:'test',url:'https://example.com'};
     window.dispatchEvent(event);await flush();
   };
   return {sent,opened,command};
@@ -155,10 +155,29 @@ for(const failure of ['rejected','stalled']) {
     let calls=0;
     const e=await startable(t,{data:()=>++calls>1?Promise.resolve()
       :failure==='rejected'?Promise.reject(new Error('sensitive detail')):new Promise(()=>{})});
-    await e.command('start');t.mock.timers.tick(45000);await flush();
+    await e.command('start');t.mock.timers.tick(75000);await flush();
     assert.deepEqual(e.opened,[]);assert.equal(e.sent.at(-1).type,'error');
     assert.match(e.sent.at(-1).message,/Reload/);assert.doesNotMatch(e.sent.at(-1).message,/sensitive/);
     await e.command('reconnect');
     assert.equal(calls,2);assert.deepEqual(e.opened,['https://example.com']);
   });
 }
+
+test('a download that outlives the ticket asks the SDK for a new one before connecting',async t=>{
+  let finish;
+  const e=await startable(t,{data:async()=>{},transport:()=>finish?Promise.resolve():new Promise(resolve=>{finish=resolve;})});
+  await e.command('start',true);t.mock.timers.tick(40000);finish();await flush();
+  assert.deepEqual(e.opened,[]);
+  const {type,reason,method,url,engineId}=e.sent.at(-1);
+  assert.deepEqual({type,reason,method,url,engineId},{type:'proxy-failure',reason:'websocket',method:'GET',url:'https://example.com',engineId:'start'});
+  await e.command('reconnect',true);
+  assert.deepEqual(e.opened,['https://example.com']);
+});
+
+test('a quick download uses the ticket it was given',async t=>{
+  let finish;
+  const e=await startable(t,{data:async()=>{},transport:()=>new Promise(resolve=>{finish=resolve;})});
+  await e.command('start',true);t.mock.timers.tick(15000);finish();await flush();
+  assert.deepEqual(e.opened,['https://example.com']);
+  assert.ok(!e.sent.some(message=>message.type==='proxy-failure'));
+});
