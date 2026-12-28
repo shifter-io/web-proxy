@@ -12,6 +12,7 @@
 !web/
 !web/**
 web/runtime/vendor/
+web/runtime/*.gz
 **/.env*
 **/*.local.*
 **/*.private.*

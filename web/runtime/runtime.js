@@ -4,7 +4,7 @@
   catch { document.getElementById('loading').textContent = 'This browsing frame is not authorized.'; return; }
   let engineId;
   const send = (type, data = {}) => bridge.send(type, {...data, engineId});
-  let frame, connection, started = false, commandVersion = 0, targetUrl;
+  let frame, connection, runtimeData, started = false, commandVersion = 0, targetUrl;
   const showError = message => {
     const loading = document.getElementById('loading');
     if (loading) loading.textContent = message;
@@ -26,7 +26,6 @@
     const { ScramjetController } = $scramjetLoadController();
     const scramjet = new ScramjetController({flags:{syncxhr:false},prefix:'/service/',files:{wasm:'/vendor/scram/scramjet.wasm.wasm',all:'/vendor/scram/scramjet.all.js',sync:'/vendor/scram/scramjet.sync.js'}});
     await runtimeDeadline(() => scramjet.init(), 'Browser storage could not initialize. Allow site storage and select Reload.');
-    await runtimeDeadline(() => prepareRuntimeData(), 'Browser setup timed out. Select Reload to try again.');
     // A crashed renderer can leave the old worker's engine/transport state
     // unusable. Install a fresh worker for this outer frame, retaining its DB
     // and cookie jar. Waiting for ready alone can return the previous worker.
@@ -34,6 +33,11 @@
     await runtimeDeadline(() => navigator.serviceWorker.register(workerUrl, {scope:'/'}), 'The browser could not register its service worker. Open this page in a full browser and select Reload.');
     await waitForRuntimeWorker(workerUrl);
     connection = new BareMux.BareMuxConnection('/vendor/baremux/worker.js');
+    // The SDK allows 20 seconds until "ready", too short for this download on a
+    // slow link. Start it now and wait for it before the first destination
+    // request. Not earlier: a pending fetch in the old worker delays the new one.
+    runtimeData = prepareRuntimeData();
+    runtimeData.catch(() => {}); // Reported by the start command.
     window.addEventListener('message', async event => {
       if (!bridge.accepts(event)) return;
       const {command,ticket,url} = event.data;
@@ -51,7 +55,15 @@
           frame?.frame.remove();
           frame = null;
           const websocket = `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/wisp/${encodeURIComponent(ticket)}/`;
-          await runtimeDeadline(() => connection.setTransport('/vendor/libcurl/index.mjs',[{websocket}]), 'The browser transport did not start. Select Reload to try again.');
+          try {
+            await runtimeDeadline(() => Promise.all([
+              runtimeData ||= prepareRuntimeData(),
+              connection.setTransport('/vendor/libcurl/index.mjs',[{websocket}]),
+            ]), 'The browser engine did not download in time.', engineDownloadLimit);
+          } catch (error) {
+            runtimeData = null; // Reload reuses this runtime, so download again.
+            throw error;
+          }
           if (version !== commandVersion) return;
           frame = scramjet.createFrame();
           frame.frame.setAttribute('sandbox','allow-scripts allow-same-origin allow-forms');
@@ -119,7 +131,7 @@
     send('ready', {heartbeat:true});
   } catch (error) {
     // Only our setup messages are shown; never surface engine internals.
-    const message = /^(This browser lacks|Browser storage could|Browser setup timed|The browser (did not activate|could not register))/.test(error.message || '')
+    const message = /^(This browser lacks|Browser storage could|The browser (did not activate|could not register))/.test(error.message || '')
       ? error.message : 'The browser runtime could not initialize. Allow site storage and select Reload to try again.';
     showError(message);
   }
